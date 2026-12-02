@@ -360,7 +360,7 @@ impl Daemon {
         self.last_paste.get() == paste
     }
 
-    fn notify(&self, title: &str, body: &str) {
+    pub fn notify(&self, title: &str, body: &str) {
         let notification = gio::Notification::new(title);
         notification.set_body(Some(body));
         notification.set_icon(&gio::ThemedIcon::new("edit-paste"));

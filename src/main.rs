@@ -104,7 +104,10 @@ fn run_command(daemon: &Daemon, command: &gio::ApplicationCommandLine) {
         glib::spawn_future_local(async move {
             match read_all(&stdin).await {
                 Ok(data) => daemon.add(data).await,
-                Err(e) => eprintln!("store: {e:#}"),
+                Err(e) => {
+                    eprintln!("store: {e:#}");
+                    daemon.notify("Copy not saved to the history", &format!("{e:#}"));
+                }
             }
             drop(command);
         });
@@ -124,7 +127,7 @@ async fn read_all(stream: &gio::InputStream) -> anyhow::Result<Vec<u8>> {
         }
 
         if data.len() + chunk.len() > MAX_COPY_SIZE {
-            anyhow::bail!("copy is larger than {} MB", MAX_COPY_SIZE / 1024 / 1024);
+            anyhow::bail!("It's larger than {} MB.", MAX_COPY_SIZE / 1024 / 1024);
         }
 
         data.extend_from_slice(&chunk);
