@@ -80,15 +80,17 @@ impl Daemon {
             return;
         }
 
-        let Ok(Some(data)) = gio::spawn_blocking(move || extract::resolve(data)).await else {
+        let Ok(Some(copied)) = gio::spawn_blocking(move || extract::inspect(data)).await else {
             return;
         };
 
-        let Some((kind, mime)) = entry::detect(&data) else {
-            return;
-        };
+        let extract::Copied {
+            kind,
+            mime,
+            hash,
+            data,
+        } = copied;
 
-        let hash = entry::hash(kind, &data);
         if self.move_to_top(&hash) {
             return;
         }
@@ -118,13 +120,9 @@ impl Daemon {
             image_text: None,
         };
 
-        let added = self.history.borrow_mut().add(entry.clone());
-        let (index, dropped) = match added {
-            Ok(added) => added,
-            Err(e) => return eprintln!("could not save history: {e:#}"),
-        };
-
+        let (index, dropped) = self.history.borrow_mut().add(entry.clone());
         let thumbnail = load_thumbnail(&self.history.borrow(), &entry);
+
         self.window.insert(index, &Item::boxed(entry, thumbnail));
         self.window.remove_last(dropped);
 
@@ -157,11 +155,8 @@ impl Daemon {
 
         let daemon = self.clone();
         self.confirm.ask(&question, &detail, "Clear", move || {
-            let cleared = daemon.history.borrow_mut().clear();
-            match cleared {
-                Ok(()) => daemon.window.remove_from(pinned),
-                Err(e) => eprintln!("could not clear history: {e:#}"),
-            }
+            daemon.history.borrow_mut().clear();
+            daemon.window.remove_from(pinned);
         });
     }
 
@@ -173,10 +168,8 @@ impl Daemon {
         };
 
         let updated = self.history.borrow_mut().set_image_text(hash, found);
-        match updated {
-            Ok(Some(index)) => self.window.update(index, self.entry(index), None),
-            Ok(None) => {}
-            Err(e) => eprintln!("could not save history: {e:#}"),
+        if let Some(index) = updated {
+            self.window.update(index, self.entry(index), None);
         }
     }
 
@@ -232,11 +225,8 @@ impl Daemon {
             return false;
         };
 
-        let moved = self.history.borrow_mut().move_to_top(from);
-        match moved {
-            Ok(to) => self.window.move_entry(from, to, self.entry(to)),
-            Err(e) => eprintln!("could not save history: {e:#}"),
-        }
+        let to = self.history.borrow_mut().move_to_top(from);
+        self.window.move_entry(from, to, self.entry(to));
 
         true
     }
@@ -246,11 +236,8 @@ impl Daemon {
             return;
         };
 
-        let moved = self.history.borrow_mut().toggle_pin(from);
-        match moved {
-            Ok(to) => self.window.move_entry(from, to, self.entry(to)),
-            Err(e) => eprintln!("could not save history: {e:#}"),
-        }
+        let to = self.history.borrow_mut().toggle_pin(from);
+        self.window.move_entry(from, to, self.entry(to));
     }
 
     fn remove(&self, entry: &Entry) {
@@ -258,45 +245,40 @@ impl Daemon {
             return;
         };
 
-        let removed = self.history.borrow_mut().remove(index);
-        if let Err(e) = removed {
-            eprintln!("could not save history: {e:#}");
-        }
-
+        self.history.borrow_mut().remove(index);
         self.window.remove(index);
     }
 
     /// The original bytes go back on the clipboard, so wl-paste sees the same
     /// hash again and the entry just moves to the top.
     fn paste(&self, entry: &Entry) {
-        let data = match self.history.borrow().data(&entry.hash) {
-            Ok(data) => data,
-            Err(e) => {
-                eprintln!("{e:#}, removing the entry");
-                return self.remove(entry);
-            }
-        };
+        self.window.hide();
 
-        let clipboard = self.window.clipboard();
-        let content = match entry.kind {
-            Kind::Text => {
-                clipboard.set_text(&String::from_utf8_lossy(&data));
-                None
+        if entry.kind == Kind::Files {
+            match self.history.borrow().data(&entry.hash) {
+                Ok(uri_list) => set_files(&self.window.clipboard(), uri_list),
+                Err(e) => eprintln!("{e:#}"),
             }
-            Kind::Image => Some(gdk::ContentProvider::for_bytes(
-                &entry.mime,
-                &glib::Bytes::from_owned(data),
-            )),
-            Kind::Files => Some(files_content(data)),
-        };
-
-        if let Some(content) = content
-            && let Err(e) = clipboard.set_content(Some(&content))
-        {
-            eprintln!("could not set the clipboard: {e}");
+            return;
         }
 
-        self.window.hide();
+        let daemon = self.clone();
+        let entry = entry.clone();
+        let blob_path = self.history.borrow().blob_path(&entry.hash);
+
+        glib::spawn_future_local(async move {
+            let mime = (entry.kind == Kind::Image).then(|| entry.mime.clone());
+            let copied = gio::spawn_blocking(move || {
+                let data = fs::read(blob_path)?;
+                extract::copy(mime.as_deref(), &data)
+            })
+            .await;
+
+            if let Ok(Err(e)) = copied {
+                eprintln!("could not paste, removing the entry: {e:#}");
+                daemon.remove(&entry);
+            }
+        });
     }
 
     fn entry(&self, index: usize) -> Entry {
@@ -389,18 +371,23 @@ fn save(
 }
 
 /// File managers read `text/uri-list` or the GNOME format, editors and terminals plain text.
-fn files_content(uri_list: Vec<u8>) -> gdk::ContentProvider {
+/// Several formats need GTK, `wl-copy` offers only one. A list of files is small enough for that.
+fn set_files(clipboard: &gdk::Clipboard, uri_list: Vec<u8>) {
     let mut gnome_format = b"copy\n".to_vec();
     gnome_format.extend_from_slice(&uri_list);
 
     let uri_list = glib::Bytes::from_owned(uri_list);
     let gnome_format = glib::Bytes::from_owned(gnome_format);
 
-    gdk::ContentProvider::new_union(&[
+    let content = gdk::ContentProvider::new_union(&[
         gdk::ContentProvider::for_bytes("text/uri-list", &uri_list),
         gdk::ContentProvider::for_bytes("x-special/gnome-copied-files", &gnome_format),
         gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &uri_list),
-    ])
+    ]);
+
+    if let Err(e) = clipboard.set_content(Some(&content)) {
+        eprintln!("could not set the clipboard: {e}");
+    }
 }
 
 fn load_thumbnail(history: &History, entry: &Entry) -> Option<gdk::Texture> {

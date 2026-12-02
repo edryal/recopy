@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Recopy
+Comment=Clipboard history
+Exec=@BINDIR@/recopy
+Icon=edit-paste
+Categories=Utility;
+Keywords=clipboard;history;paste;
+StartupNotify=false

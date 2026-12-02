@@ -81,7 +81,7 @@ impl History {
 
     /// The data has to be written to `blob_path` first.
     /// Returns where the entry was put and how many old ones were dropped from the end.
-    pub fn add(&mut self, entry: Entry) -> anyhow::Result<(usize, usize)> {
+    pub fn add(&mut self, entry: Entry) -> (usize, usize) {
         let index = self.pinned_count();
         self.entries.insert(index, entry);
 
@@ -91,12 +91,12 @@ impl History {
             self.delete_files(&old.hash);
         }
 
-        self.save()?;
-        Ok((index, dropped))
+        self.save();
+        (index, dropped)
     }
 
     /// To the top of its group, pinned or not. Returns the new index.
-    pub fn move_to_top(&mut self, index: usize) -> anyhow::Result<usize> {
+    pub fn move_to_top(&mut self, index: usize) -> usize {
         let top = if self.entries[index].pinned {
             0
         } else {
@@ -106,54 +106,55 @@ impl History {
         if index != top {
             let entry = self.entries.remove(index);
             self.entries.insert(top, entry);
-            self.save()?;
+            self.save();
         }
 
-        Ok(top)
+        top
     }
 
     /// Returns the new index.
-    pub fn toggle_pin(&mut self, index: usize) -> anyhow::Result<usize> {
+    pub fn toggle_pin(&mut self, index: usize) -> usize {
         let mut entry = self.entries.remove(index);
         entry.pinned = !entry.pinned;
 
         let top = if entry.pinned { 0 } else { self.pinned_count() };
         self.entries.insert(top, entry);
 
-        self.save()?;
-        Ok(top)
+        self.save();
+        top
     }
 
-    pub fn set_image_text(&mut self, hash: &str, text: String) -> anyhow::Result<Option<usize>> {
-        let Some(index) = self.index_of(hash) else {
-            return Ok(None);
-        };
-
+    pub fn set_image_text(&mut self, hash: &str, text: String) -> Option<usize> {
+        let index = self.index_of(hash)?;
         self.entries[index].image_text = Some(text);
 
-        self.save()?;
-        Ok(Some(index))
+        self.save();
+        Some(index)
     }
 
-    pub fn remove(&mut self, index: usize) -> anyhow::Result<()> {
+    pub fn remove(&mut self, index: usize) {
         let entry = self.entries.remove(index);
         self.delete_files(&entry.hash);
 
-        self.save()
+        self.save();
     }
 
-    pub fn clear(&mut self) -> anyhow::Result<()> {
+    pub fn clear(&mut self) {
         for entry in self.entries.split_off(self.pinned_count()) {
             self.delete_files(&entry.hash);
         }
 
-        self.save()
+        self.save();
     }
 
     /// Fixes files written by older versions.
     fn tidy(&mut self) {
         // a stable sort, the order inside both groups stays the same
         self.entries.sort_by_key(|entry| !entry.pinned);
+
+        // UTF-16 text, saved before it was filtered out
+        self.entries
+            .retain(|entry| !(entry.kind == Kind::Text && entry.text.contains('\0')));
 
         // the text found in images used to be appended to `text`, it gets read again
         for entry in &mut self.entries {
@@ -191,8 +192,16 @@ impl History {
         let _ = fs::remove_file(self.thumbnail_path(hash));
     }
 
+    /// Failing to save is only logged: memory stays the source of truth,
+    /// so the list on screen can't get out of sync, and the next save writes everything.
+    fn save(&self) {
+        if let Err(e) = self.write() {
+            eprintln!("could not save history: {e:#}");
+        }
+    }
+
     /// Through a temp file, so a crash can't leave a half-written history.
-    fn save(&self) -> anyhow::Result<()> {
+    fn write(&self) -> anyhow::Result<()> {
         let path = self.dir.join("history.json");
         let temp_path = path.with_extension("json.temp");
 
@@ -228,7 +237,11 @@ mod tests {
 
     fn add_text(history: &mut History, hash: &str) {
         fs::write(history.blob_path(hash), hash).unwrap();
-        history.add(entry(hash, Kind::Text, hash)).unwrap();
+        history.add(entry(hash, Kind::Text, hash));
+    }
+
+    fn add_text_without_blob(history: &mut History, hash: &str) {
+        history.add(entry(hash, Kind::Text, hash));
     }
 
     fn hashes(history: &History) -> Vec<&str> {
@@ -253,10 +266,10 @@ mod tests {
             add_text(&mut history, hash);
         }
 
-        assert_eq!(history.move_to_top(2).unwrap(), 0);
+        assert_eq!(history.move_to_top(2), 0);
         assert_eq!(hashes(&history), ["a", "c", "b"]);
 
-        history.remove(0).unwrap();
+        history.remove(0);
         assert_eq!(hashes(&history), ["c", "b"]);
         assert!(history.data("a").is_err());
     }
@@ -268,16 +281,16 @@ mod tests {
             add_text(&mut history, hash);
         }
 
-        assert_eq!(history.toggle_pin(2).unwrap(), 0);
+        assert_eq!(history.toggle_pin(2), 0);
         assert_eq!(hashes(&history), ["a", "c", "b"]);
 
         add_text(&mut history, "d");
         assert_eq!(hashes(&history), ["a", "d", "c", "b"]);
 
-        assert_eq!(history.move_to_top(3).unwrap(), 1);
+        assert_eq!(history.move_to_top(3), 1);
         assert_eq!(hashes(&history), ["a", "b", "d", "c"]);
 
-        assert_eq!(history.toggle_pin(0).unwrap(), 0);
+        assert_eq!(history.toggle_pin(0), 0);
         assert_eq!(history.pinned_count(), 0);
     }
 
@@ -287,9 +300,9 @@ mod tests {
         for hash in ["a", "b", "c"] {
             add_text(&mut history, hash);
         }
-        history.toggle_pin(1).unwrap();
+        history.toggle_pin(1);
 
-        history.clear().unwrap();
+        history.clear();
         assert_eq!(hashes(&history), ["b"]);
         assert!(history.data("b").is_ok());
         assert!(history.data("a").is_err());
@@ -299,7 +312,7 @@ mod tests {
     fn pinned_entries_are_never_dropped() {
         let mut history = empty_history("pin-limit");
         add_text(&mut history, "pinned");
-        history.toggle_pin(0).unwrap();
+        history.toggle_pin(0);
 
         for i in 0..=MAX_ENTRIES {
             add_text(&mut history, &i.to_string());
@@ -313,12 +326,10 @@ mod tests {
     #[test]
     fn image_text_is_set_not_appended() {
         let mut history = empty_history("image-text");
-        history
-            .add(entry("img", Kind::Image, "Image 10 × 10"))
-            .unwrap();
+        history.add(entry("img", Kind::Image, "Image 10 × 10"));
 
-        history.set_image_text("img", "hello".into()).unwrap();
-        history.set_image_text("img", "hello".into()).unwrap();
+        history.set_image_text("img", "hello".into());
+        history.set_image_text("img", "hello".into());
 
         let image = &history.entries()[0];
         assert_eq!(image.text, "Image 10 × 10");
@@ -343,6 +354,19 @@ mod tests {
         let loaded = History::load_from(history.dir.clone()).unwrap();
         assert_eq!(hashes(&loaded), ["pinned", "img"]);
         assert_eq!(loaded.entries()[1].text, "Image 702 × 242");
+    }
+
+    #[test]
+    fn keeps_working_when_saving_fails() {
+        let mut history = empty_history("read-only");
+        add_text(&mut history, "a");
+
+        fs::remove_dir_all(&history.dir).unwrap();
+        add_text_without_blob(&mut history, "b");
+        history.toggle_pin(1);
+
+        assert_eq!(hashes(&history), ["a", "b"]);
+        assert!(history.entries()[0].pinned);
     }
 
     #[test]

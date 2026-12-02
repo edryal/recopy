@@ -37,7 +37,9 @@ pub fn detect(data: &[u8]) -> Option<(Kind, &'static str)> {
     }
 
     let text = std::str::from_utf8(data).ok()?;
-    if text.trim().is_empty() {
+
+    // real text never has NUL bytes, UTF-16 text does
+    if text.trim().is_empty() || text.contains('\0') {
         return None;
     }
 
@@ -163,6 +165,11 @@ mod tests {
     fn ignores_empty_and_binary() {
         assert_eq!(kind_of(b"  \n\t"), None);
         assert_eq!(kind_of(b"\xff\xfe\x00..."), None);
+    }
+
+    #[test]
+    fn ignores_utf16_text() {
+        assert_eq!(kind_of(b"h\0t\0t\0p\0s\0:\0/\0/\0"), None);
     }
 
     #[test]

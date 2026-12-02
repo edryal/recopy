@@ -115,7 +115,7 @@ async fn read_all(stream: &gio::InputStream) -> anyhow::Result<Vec<u8>> {
 
     loop {
         let chunk = stream
-            .read_bytes_future(64 * 1024, glib::Priority::DEFAULT)
+            .read_bytes_future(1024 * 1024, glib::Priority::DEFAULT)
             .await?;
 
         if chunk.is_empty() {

@@ -4,11 +4,59 @@ use std::{
     process::{Command, Stdio},
 };
 
+use crate::entry::{self, Kind};
+
 const THUMBNAIL_SIZE: (u32, u32) = (480, 120);
 
+pub struct Copied {
+    pub kind: Kind,
+    pub mime: &'static str,
+    pub hash: String,
+    pub data: Vec<u8>,
+}
+
+/// Works out what was copied. `None` for copies that shouldn't be saved.
+pub fn inspect(data: Vec<u8>) -> Option<Copied> {
+    let is_image = matches!(entry::detect(&data), Some((Kind::Image, _)));
+    let data = if is_image { data } else { resolve(data)? };
+
+    let (kind, mime) = entry::detect(&data)?;
+    let hash = entry::hash(kind, &data);
+
+    Some(Copied {
+        kind,
+        mime,
+        hash,
+        data,
+    })
+}
+
+/// Puts the data back on the clipboard. `wl-copy` serves it from its own process,
+/// so big copies can't block recopy, and the clipboard survives quitting recopy.
+pub fn copy(mime: Option<&str>, data: &[u8]) -> anyhow::Result<()> {
+    let mut command = Command::new("wl-copy");
+    if let Some(mime) = mime {
+        command.args(["--type", mime]);
+    }
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(data)?;
+    }
+
+    let status = child.wait()?;
+    anyhow::ensure!(status.success(), "wl-copy failed: {status}");
+
+    Ok(())
+}
+
 /// `wl-paste --type text` hands us only one text format, sometimes the wrong one.
-/// Returns `None` for copies that shouldn't be saved.
-pub fn resolve(data: Vec<u8>) -> Option<Vec<u8>> {
+fn resolve(data: Vec<u8>) -> Option<Vec<u8>> {
     if looks_like_paths(&data) {
         // file managers offer copied files both as plain paths and as a uri list
         return Some(clipboard("text/uri-list").unwrap_or(data));
@@ -35,6 +83,7 @@ pub fn save_thumbnail(data: &[u8], path: &Path) -> anyhow::Result<(u32, u32)> {
 pub fn text_in_image(data: &[u8]) -> anyhow::Result<Option<String>> {
     let child = Command::new("tesseract")
         .args(["stdin", "stdout", "--psm", "3"])
+        .env("OMP_THREAD_LIMIT", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

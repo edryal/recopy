@@ -33,9 +33,10 @@ sudo pacman -S tesseract tesseract-data-eng   # optional
 ```sh
 git clone https://codeberg.org/edryal/recopy.git
 cd recopy
-cargo install --path . --root ~/.local
+make install
 ```
 
+This installs `recopy` to `~/.local/bin` and adds it to your app launcher.
 Make sure `~/.local/bin` is in your `PATH`.
 
 ## Usage
