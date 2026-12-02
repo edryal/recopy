@@ -174,11 +174,21 @@ impl HistoryWindow {
         self.paused_badge.set_visible(paused);
     }
 
-    pub fn on_activate(&self, callback: impl Fn(Entry) + 'static) {
+    /// `callback` gets whether Ctrl was held, to copy the entry as a file.
+    pub fn on_activate(&self, callback: impl Fn(Entry, bool) + 'static) {
         let window = self.clone();
-        self.list.connect_activate(move |_, position| {
+        self.list.connect_activate(move |list, position| {
+            let ctrl = WidgetExt::display(list)
+                .default_seat()
+                .and_then(|seat| seat.keyboard())
+                .is_some_and(|keyboard| {
+                    keyboard
+                        .modifier_state()
+                        .contains(gdk::ModifierType::CONTROL_MASK)
+                });
+
             if let Some(entry) = window.entry_at(position) {
-                callback(entry);
+                callback(entry, ctrl);
             }
         });
     }

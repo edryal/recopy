@@ -10,7 +10,7 @@ use gtk::{gdk, gio, glib, prelude::*};
 use crate::{
     confirm::Confirm,
     entry::{self, Entry, Kind},
-    extract,
+    export, extract,
     row::Item,
     storage::History,
     window::HistoryWindow,
@@ -23,6 +23,8 @@ pub struct Daemon {
     app: gtk::Application,
     history: Rc<RefCell<History>>,
     paused: Rc<Cell<bool>>,
+    /// Counts pastes, so a slow one finishing late can't override a newer one.
+    last_paste: Rc<Cell<u64>>,
 }
 
 impl Daemon {
@@ -43,6 +45,7 @@ impl Daemon {
             app: app.clone(),
             history: Rc::new(RefCell::new(history)),
             paused: Rc::default(),
+            last_paste: Rc::default(),
         };
 
         daemon.connect_window();
@@ -59,20 +62,14 @@ impl Daemon {
         self.paused.set(paused);
         self.window.set_paused(paused);
 
-        let (title, body) = if paused {
-            (
+        if paused {
+            self.notify(
                 "Clipboard history paused",
                 "New copies aren't saved until you resume it from the tray.",
-            )
+            );
         } else {
-            ("Clipboard history resumed", "New copies are saved again.")
-        };
-
-        let notification = gio::Notification::new(title);
-        notification.set_body(Some(body));
-        notification.set_icon(&gio::ThemedIcon::new("edit-paste"));
-
-        self.app.send_notification(Some("recording"), &notification);
+            self.notify("Clipboard history resumed", "New copies are saved again.");
+        }
     }
 
     pub async fn add(&self, data: Vec<u8>) {
@@ -80,7 +77,10 @@ impl Daemon {
             return;
         }
 
-        let Ok(Some(copied)) = gio::spawn_blocking(move || extract::inspect(data)).await else {
+        let export_dir = self.history.borrow().export_dir().to_path_buf();
+        let inspected = gio::spawn_blocking(move || extract::inspect(data, &export_dir)).await;
+
+        let Ok(Some(copied)) = inspected else {
             return;
         };
 
@@ -253,11 +253,12 @@ impl Daemon {
     /// hash again and the entry just moves to the top.
     fn paste(&self, entry: &Entry) {
         self.window.hide();
+        let paste = self.next_paste();
 
         if entry.kind == Kind::Files {
             match self.history.borrow().data(&entry.hash) {
                 Ok(uri_list) => set_files(&self.window.clipboard(), uri_list),
-                Err(e) => eprintln!("{e:#}"),
+                Err(e) => self.paste_failed(entry, &e),
             }
             return;
         }
@@ -267,18 +268,104 @@ impl Daemon {
         let blob_path = self.history.borrow().blob_path(&entry.hash);
 
         glib::spawn_future_local(async move {
+            let data = match gio::spawn_blocking(move || fs::read(blob_path)).await {
+                Ok(Ok(data)) => data,
+                Ok(Err(e)) => return daemon.paste_failed(&entry, &e.into()),
+                Err(_) => return,
+            };
+
+            if !daemon.is_last_paste(paste) {
+                return;
+            }
+
             let mime = (entry.kind == Kind::Image).then(|| entry.mime.clone());
-            let copied = gio::spawn_blocking(move || {
-                let data = fs::read(blob_path)?;
-                extract::copy(mime.as_deref(), &data)
+            let copied = gio::spawn_blocking(move || extract::copy(mime.as_deref(), &data)).await;
+
+            if let Ok(Err(e)) = copied {
+                daemon.notify("Couldn't copy the entry", &format!("{e:#}"));
+            }
+        });
+    }
+
+    /// Images and text go on the clipboard as a file, to paste into a file manager.
+    /// The clipboard is set right away, the file is created in the background.
+    fn paste_as_file(&self, entry: &Entry) {
+        let local_time = glib::DateTime::from_unix_local(entry.copied_at.cast_signed())
+            .and_then(|time| time.format("%Y-%m-%d %H-%M-%S"));
+
+        let (export_dir, blob_path) = {
+            let history = self.history.borrow();
+            (
+                history.export_dir().to_path_buf(),
+                history.blob_path(&entry.hash),
+            )
+        };
+
+        let Ok(local_time) = local_time else {
+            return self.paste(entry);
+        };
+        let Some(target) = export::path(&export_dir, entry, &local_time) else {
+            return self.paste(entry);
+        };
+        let Ok(uri) = glib::filename_to_uri(&target, None) else {
+            return self.paste(entry);
+        };
+
+        self.window.hide();
+        let paste = self.next_paste();
+        set_files(&self.window.clipboard(), format!("{uri}\n").into_bytes());
+
+        // pasting moves an entry to the top through the clipboard watcher, which ignores exports
+        self.move_to_top(&entry.hash);
+
+        let daemon = self.clone();
+        let entry = entry.clone();
+
+        glib::spawn_future_local(async move {
+            let created = gio::spawn_blocking(move || {
+                let created = export::create(&blob_path, &target);
+                export::remove_old(&export_dir);
+                created
             })
             .await;
 
-            if let Ok(Err(e)) = copied {
-                eprintln!("could not paste, removing the entry: {e:#}");
-                daemon.remove(&entry);
+            let Ok(Err(e)) = created else {
+                return;
+            };
+
+            if e.kind() == std::io::ErrorKind::NotFound {
+                daemon.paste_failed(&entry, &e.into());
+            } else if daemon.is_last_paste(paste) {
+                daemon.notify("Couldn't copy as a file", &e.to_string());
             }
         });
+    }
+
+    fn paste_failed(&self, entry: &Entry, error: &anyhow::Error) {
+        eprintln!("could not paste, removing the entry: {error:#}");
+        self.notify(
+            "Couldn't copy the entry",
+            "Its saved data is missing, so it was removed from the history.",
+        );
+        self.remove(entry);
+    }
+
+    fn next_paste(&self) -> u64 {
+        let paste = self.last_paste.get() + 1;
+        self.last_paste.set(paste);
+        paste
+    }
+
+    fn is_last_paste(&self, paste: u64) -> bool {
+        self.last_paste.get() == paste
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        let notification = gio::Notification::new(title);
+        notification.set_body(Some(body));
+        notification.set_icon(&gio::ThemedIcon::new("edit-paste"));
+
+        self.app.send_notification(None, &notification);
     }
 
     fn entry(&self, index: usize) -> Entry {
@@ -296,7 +383,13 @@ impl Daemon {
 
     fn connect_window(&self) {
         let daemon = self.clone();
-        self.window.on_activate(move |entry| daemon.paste(&entry));
+        self.window.on_activate(move |entry, as_file| {
+            if as_file {
+                daemon.paste_as_file(&entry);
+            } else {
+                daemon.paste(&entry);
+            }
+        });
 
         let daemon = self.clone();
         self.window
@@ -328,7 +421,11 @@ impl Daemon {
 
             gdk::Key::Return | gdk::Key::KP_Enter => {
                 if let Some(entry) = window.selected() {
-                    self.paste(&entry);
+                    if ctrl {
+                        self.paste_as_file(&entry);
+                    } else {
+                        self.paste(&entry);
+                    }
                 }
             }
             gdk::Key::s if ctrl => {

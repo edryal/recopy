@@ -11,6 +11,7 @@ Small clipboard history for wayland
 - Fuzzy search, also inside images (with `tesseract`)
 - Filter by text, images or files
 - Pin entries so they stay on top and are never cleared
+- Copy images and text as files, to paste them into a file manager
 - Tray icon to pause recording or clear the history
 - Skips passwords copied from password managers
 
@@ -64,7 +65,8 @@ Selecting an entry copies it back to the clipboard. The history is stored in `~/
 | Ctrl + D, Page Down | Jump 5 rows down |
 | Ctrl + G, Ctrl + Home | Jump to the top |
 | Ctrl + Shift + G, Ctrl + End | Jump to the bottom |
-| Enter | Copy |
+| Enter, Click | Copy |
+| Ctrl + Enter, Ctrl + Click | Copy as a file |
 | Ctrl + S | Pin / unpin |
 | Shift + Delete | Delete the entry |
 | Tab / Shift + Tab | Next / previous filter tab |

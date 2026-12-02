@@ -4,7 +4,10 @@ use std::{
     process::{Command, Stdio},
 };
 
-use crate::entry::{self, Kind};
+use crate::{
+    entry::{self, Kind},
+    export,
+};
 
 const THUMBNAIL_SIZE: (u32, u32) = (480, 120);
 
@@ -16,11 +19,15 @@ pub struct Copied {
 }
 
 /// Works out what was copied. `None` for copies that shouldn't be saved.
-pub fn inspect(data: Vec<u8>) -> Option<Copied> {
+pub fn inspect(data: Vec<u8>, export_dir: &Path) -> Option<Copied> {
     let is_image = matches!(entry::detect(&data), Some((Kind::Image, _)));
     let data = if is_image { data } else { resolve(data)? };
 
     let (kind, mime) = entry::detect(&data)?;
+    if kind == Kind::Files && export::is_ours(&data, export_dir) {
+        return None;
+    }
+
     let hash = entry::hash(kind, &data);
 
     Some(Copied {

@@ -1,6 +1,7 @@
 mod confirm;
 mod daemon;
 mod entry;
+mod export;
 mod extract;
 mod layer;
 mod row;

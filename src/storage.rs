@@ -1,4 +1,8 @@
-use std::{collections::HashSet, fs, io, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Context;
 use directories::ProjectDirs;
@@ -12,6 +16,7 @@ const MAX_ENTRIES: usize = 300;
 /// The data of each entry is in `blobs/<hash>`, image thumbnails in `thumbnails/<hash>.png`.
 pub struct History {
     dir: PathBuf,
+    export_dir: PathBuf,
     entries: Vec<Entry>,
 }
 
@@ -20,12 +25,19 @@ impl History {
         let dirs = ProjectDirs::from("org", "codeberg.edryal", env!("CARGO_PKG_NAME"))
             .context("could not find the home directory")?;
 
-        Self::load_from(dirs.data_dir().to_path_buf())
+        Self::load_from(
+            dirs.data_dir().to_path_buf(),
+            dirs.cache_dir().join("files"),
+        )
     }
 
-    pub fn load_from(dir: PathBuf) -> anyhow::Result<Self> {
+    pub fn load_from(dir: PathBuf, export_dir: PathBuf) -> anyhow::Result<Self> {
         fs::create_dir_all(dir.join("blobs"))?;
         fs::create_dir_all(dir.join("thumbnails"))?;
+
+        // exports are only needed while they're on the clipboard, which is gone after a restart
+        let _ = fs::remove_dir_all(&export_dir);
+        fs::create_dir_all(&export_dir)?;
 
         let path = dir.join("history.json");
         let json = match fs::read(&path) {
@@ -36,6 +48,7 @@ impl History {
 
         let mut history = Self {
             dir,
+            export_dir,
             entries: Vec::new(),
         };
 
@@ -69,6 +82,11 @@ impl History {
 
     pub fn data(&self, hash: &str) -> anyhow::Result<Vec<u8>> {
         fs::read(self.blob_path(hash)).with_context(|| format!("missing data for {hash}"))
+    }
+
+    /// Entries copied as files, see `export`.
+    pub fn export_dir(&self) -> &Path {
+        &self.export_dir
     }
 
     pub fn blob_path(&self, hash: &str) -> PathBuf {
@@ -220,7 +238,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("recopy-{test_name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
-        History::load_from(dir).unwrap()
+        History::load_from(dir.join("data"), dir.join("files")).unwrap()
+    }
+
+    fn reload(history: &History) -> History {
+        History::load_from(history.dir.clone(), history.export_dir.clone()).unwrap()
     }
 
     fn entry(hash: &str, kind: Kind, text: &str) -> Entry {
@@ -254,7 +276,7 @@ mod tests {
         add_text(&mut history, "a");
         add_text(&mut history, "b");
 
-        let loaded = History::load_from(history.dir.clone()).unwrap();
+        let loaded = reload(&history);
         assert_eq!(hashes(&loaded), ["b", "a"]);
         assert_eq!(loaded.data("a").unwrap(), b"a");
     }
@@ -351,7 +373,7 @@ mod tests {
         let json = serde_json::to_vec(&[old_image, pinned]).unwrap();
         fs::write(history.dir.join("history.json"), json).unwrap();
 
-        let loaded = History::load_from(history.dir.clone()).unwrap();
+        let loaded = reload(&history);
         assert_eq!(hashes(&loaded), ["pinned", "img"]);
         assert_eq!(loaded.entries()[1].text, "Image 702 × 242");
     }
@@ -361,7 +383,7 @@ mod tests {
         let mut history = empty_history("read-only");
         add_text(&mut history, "a");
 
-        fs::remove_dir_all(&history.dir).unwrap();
+        fs::remove_dir_all(history.dir.parent().unwrap()).unwrap();
         add_text_without_blob(&mut history, "b");
         history.toggle_pin(1);
 
@@ -374,9 +396,18 @@ mod tests {
         let history = empty_history("corrupt");
         fs::write(history.dir.join("history.json"), b"{ not json").unwrap();
 
-        let loaded = History::load_from(history.dir.clone()).unwrap();
+        let loaded = reload(&history);
         assert!(loaded.entries().is_empty());
         assert!(loaded.dir.join("history.json.corrupt").exists());
+    }
+
+    #[test]
+    fn empties_exports_on_load() {
+        let history = empty_history("exports");
+        fs::create_dir_all(history.export_dir.join("abc")).unwrap();
+
+        let loaded = reload(&history);
+        assert_eq!(fs::read_dir(loaded.export_dir()).unwrap().count(), 0);
     }
 
     #[test]
@@ -387,7 +418,7 @@ mod tests {
         fs::write(history.thumbnail_path("orphan"), b"x").unwrap();
         fs::create_dir_all(history.dir.join("thumbs")).unwrap();
 
-        let loaded = History::load_from(history.dir.clone()).unwrap();
+        let loaded = reload(&history);
         assert!(loaded.data("kept").is_ok());
         assert!(loaded.data("orphan").is_err());
         assert!(!loaded.thumbnail_path("orphan").exists());
