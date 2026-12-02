@@ -6,7 +6,6 @@ use crate::layer;
 
 type Callback = Box<dyn FnOnce()>;
 
-/// A small yes/no question in its own window, styled by our CSS like the panel.
 #[derive(Clone)]
 pub struct Confirm {
     window: gtk::ApplicationWindow,
@@ -75,8 +74,6 @@ impl Confirm {
         confirm
     }
 
-    /// `on_accept` runs only if the accept button is clicked.
-    /// Cancel, Escape and clicking outside just close the question.
     pub fn ask(
         &self,
         question: &str,

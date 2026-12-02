@@ -14,7 +14,6 @@ pub fn cover_screen(window: &gtk::ApplicationWindow) {
     }
 }
 
-/// Runs `callback` when the empty, transparent part of the window is clicked.
 pub fn on_click_outside(window: &gtk::ApplicationWindow, callback: impl Fn() + 'static) {
     let click = gtk::GestureClick::new();
     click.connect_released(glib::clone!(

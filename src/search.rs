@@ -2,7 +2,6 @@ use std::cell::{Cell, RefCell};
 
 use crate::{entry::Kind, row::Item};
 
-/// What the list is filtered by: the search text and the selected tab.
 #[derive(Default)]
 pub struct Filter {
     query: RefCell<String>,
@@ -43,7 +42,7 @@ fn letters_in_order(term: &str, word: &str) -> bool {
         return true;
     };
 
-    if term.len() < 3 || !word.starts_with(first) {
+    if term.chars().count() < 3 || !word.starts_with(first) {
         return false;
     }
 

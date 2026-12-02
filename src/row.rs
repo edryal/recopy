@@ -1,11 +1,10 @@
 use gtk::{gdk, glib, pango, prelude::*};
 
-use crate::entry::{Entry, Kind};
+use crate::entry::{self, Entry, Kind};
 
 const THUMBNAIL_HEIGHT: i32 = 120;
 const LABEL_LENGTH: usize = 200;
 
-/// One row of the list.
 pub struct Item {
     pub entry: Entry,
     pub thumbnail: Option<gdk::Texture>,
@@ -15,8 +14,13 @@ pub struct Item {
 
 impl Item {
     pub fn boxed(entry: Entry, thumbnail: Option<gdk::Texture>) -> glib::BoxedAnyObject {
+        let search_text = match &entry.image_text {
+            Some(image_text) => format!("{} {image_text}", entry.text),
+            None => entry.text.clone(),
+        };
+
         glib::BoxedAnyObject::new(Self {
-            search_text: entry.text.to_lowercase(),
+            search_text: search_text.to_lowercase(),
             label: entry.text.chars().take(LABEL_LENGTH).collect(),
             entry,
             thumbnail,
@@ -24,7 +28,7 @@ impl Item {
     }
 }
 
-/// Rows are created once in `setup` and reused for different entries in `bind`,
+/// Rows are created once in `setup` and reused for other entries in `bind`,
 /// so `bind` has to set every widget of the row.
 pub fn factory() -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
@@ -45,22 +49,27 @@ pub fn factory() -> gtk::SignalListItemFactory {
 }
 
 fn new_row() -> gtk::Box {
-    let icon = gtk::Image::from_icon_name("folder-documents-symbolic");
     let picture = gtk::Picture::builder()
         .content_fit(gtk::ContentFit::Contain)
         .height_request(THUMBNAIL_HEIGHT)
+        .hexpand(true)
         .halign(gtk::Align::Start)
         .build();
+
+    let icon = gtk::Image::from_icon_name("folder-documents-symbolic");
+
     let label = gtk::Label::builder()
         .xalign(0.0)
         .hexpand(true)
         .single_line_mode(true)
         .ellipsize(pango::EllipsizeMode::End)
         .build();
-    let pin = gtk::Image::builder()
-        .icon_name("view-pin-symbolic")
-        .halign(gtk::Align::End)
-        .hexpand(true)
+
+    let pin = gtk::Image::from_icon_name("view-pin-symbolic");
+
+    let age = gtk::Label::builder()
+        .valign(gtk::Align::Start)
+        .css_classes(["age"])
         .build();
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -68,6 +77,7 @@ fn new_row() -> gtk::Box {
     row.append(&icon);
     row.append(&label);
     row.append(&pin);
+    row.append(&age);
 
     row
 }
@@ -80,6 +90,7 @@ fn bind_row(list_item: &gtk::ListItem) -> Option<()> {
     let icon = picture.next_sibling()?;
     let label = icon.next_sibling().and_downcast::<gtk::Label>()?;
     let pin = label.next_sibling()?;
+    let age = pin.next_sibling().and_downcast::<gtk::Label>()?;
 
     let item = item.borrow::<Item>();
     let kind = item.entry.kind;
@@ -90,6 +101,7 @@ fn bind_row(list_item: &gtk::ListItem) -> Option<()> {
     label.set_visible(item.thumbnail.is_none());
     label.set_label(&item.label);
     pin.set_visible(item.entry.pinned);
+    age.set_label(&entry::age(item.entry.copied_at, entry::now()));
 
     Some(())
 }

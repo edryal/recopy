@@ -1161,7 +1161,6 @@ dependencies = [
  "ksni",
  "serde",
  "serde_json",
- "toml",
 ]
 
 [[package]]

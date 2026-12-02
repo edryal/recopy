@@ -1,6 +1,3 @@
-//! Slow work that runs on background threads: thumbnails, text in images,
-//! and finding out whether copied text is really a list of files.
-
 use std::{
     io::{self, Write},
     path::Path,
@@ -9,15 +6,32 @@ use std::{
 
 const THUMBNAIL_SIZE: (u32, u32) = (480, 120);
 
-/// Saves a small version of the image to `path`. Returns the original size.
+/// `wl-paste --type text` hands us only one text format, sometimes the wrong one.
+/// Returns `None` for copies that shouldn't be saved.
+pub fn resolve(data: Vec<u8>) -> Option<Vec<u8>> {
+    if looks_like_paths(&data) {
+        // file managers offer copied files both as plain paths and as a uri list
+        return Some(clipboard("text/uri-list").unwrap_or(data));
+    }
+
+    if looks_like_html(&data) && clipboard_types().iter().any(|t| t.starts_with("image/")) {
+        // an image copied in a browser, the image watcher saves the image itself
+        return None;
+    }
+
+    Some(data)
+}
+
 pub fn save_thumbnail(data: &[u8], path: &Path) -> anyhow::Result<(u32, u32)> {
     let image = image::load_from_memory(data)?;
     let (max_width, max_height) = THUMBNAIL_SIZE;
+
     image.thumbnail(max_width, max_height).save(path)?;
+
     Ok((image.width(), image.height()))
 }
 
-/// Runs the `tesseract` command. Returns `None` if it isn't installed.
+/// `None` if tesseract isn't installed.
 pub fn text_in_image(data: &[u8]) -> anyhow::Result<Option<String>> {
     let child = Command::new("tesseract")
         .args(["stdin", "stdout", "--psm", "3"])
@@ -35,45 +49,60 @@ pub fn text_in_image(data: &[u8]) -> anyhow::Result<Option<String>> {
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(data)?;
     }
-    let output = child.wait_with_output()?;
 
+    let output = child.wait_with_output()?;
     Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
-/// File managers put copied files on the clipboard twice: as `text/uri-list`
-/// and as plain text paths. `wl-paste --type text` only gives us the paths,
-/// so this asks for the file list. Returns `None` if there isn't one.
-pub fn copied_files() -> Option<Vec<u8>> {
-    let types = Command::new("wl-paste").arg("--list-types").output().ok()?;
-    let has_files = String::from_utf8_lossy(&types.stdout)
-        .lines()
-        .any(|mime| mime.trim() == "text/uri-list");
-
-    if !has_files {
-        return None;
-    }
-
-    let uris = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text/uri-list"])
-        .output()
-        .ok()?;
-    uris.status.success().then_some(uris.stdout)
+fn clipboard_types() -> Vec<String> {
+    wl_paste(&["--list-types"])
+        .map(|types| {
+            String::from_utf8_lossy(&types)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-/// Whether every line of the text looks like an absolute path.
-pub fn looks_like_paths(data: &[u8]) -> bool {
+fn clipboard(mime: &str) -> Option<Vec<u8>> {
+    if clipboard_types().iter().any(|t| t == mime) {
+        wl_paste(&["--no-newline", "--type", mime])
+    } else {
+        None
+    }
+}
+
+/// With a timeout, the app that owns the clipboard could otherwise block this forever.
+fn wl_paste(args: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new("timeout")
+        .args(["2", "wl-paste"])
+        .args(args)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    output.status.success().then_some(output.stdout)
+}
+
+fn looks_like_paths(data: &[u8]) -> bool {
     let text = String::from_utf8_lossy(data);
     let mut lines = text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .peekable();
+
     lines.peek().is_some() && lines.all(|line| line.starts_with('/'))
+}
+
+fn looks_like_html(data: &[u8]) -> bool {
+    data.trim_ascii_start().starts_with(b"<")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::looks_like_paths;
+    use super::*;
 
     #[test]
     fn detects_paths() {
@@ -82,5 +111,12 @@ mod tests {
         assert!(!looks_like_paths(b"cd /home/me"));
         assert!(!looks_like_paths(b"/home/me/a.txt\nhello"));
         assert!(!looks_like_paths(b""));
+    }
+
+    #[test]
+    fn detects_html() {
+        assert!(looks_like_html(b"<img src=\"a.png\">"));
+        assert!(looks_like_html(b"\n  <meta charset=\"utf-8\"><img>"));
+        assert!(!looks_like_html(b"a < b"));
     }
 }

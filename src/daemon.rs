@@ -1,8 +1,8 @@
 use std::{
     cell::{Cell, RefCell},
+    fs,
+    path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use gtk::{gdk, gio, glib, prelude::*};
@@ -16,7 +16,6 @@ use crate::{
     window::HistoryWindow,
 };
 
-/// The running app. Cloning it is cheap: the clones share the same data.
 #[derive(Clone)]
 pub struct Daemon {
     pub window: HistoryWindow,
@@ -31,10 +30,12 @@ impl Daemon {
         let history = History::load()?;
         let window = HistoryWindow::new(app);
 
-        for entry in history.entries() {
-            let thumbnail = load_thumbnail(&history, entry);
-            window.items.append(&Item::boxed(entry.clone(), thumbnail));
-        }
+        let items: Vec<_> = history
+            .entries()
+            .iter()
+            .map(|entry| Item::boxed(entry.clone(), load_thumbnail(&history, entry)))
+            .collect();
+        window.set_items(&items);
 
         let daemon = Self {
             window,
@@ -43,8 +44,9 @@ impl Daemon {
             history: Rc::new(RefCell::new(history)),
             paused: Rc::default(),
         };
+
         daemon.connect_window();
-        glib::spawn_future_local(daemon.clone().repair_old_images());
+        glib::spawn_future_local(daemon.clone().finish_old_images());
 
         Ok(daemon)
     }
@@ -57,142 +59,80 @@ impl Daemon {
         self.paused.set(paused);
         self.window.set_paused(paused);
 
-        let notification = if paused {
-            gio::Notification::new("Clipboard history paused")
+        let (title, body) = if paused {
+            (
+                "Clipboard history paused",
+                "New copies aren't saved until you resume it from the tray.",
+            )
         } else {
-            gio::Notification::new("Clipboard history resumed")
+            ("Clipboard history resumed", "New copies are saved again.")
         };
 
-        notification.set_body(Some(if paused {
-            "New copies aren't saved until you resume it from the tray."
-        } else {
-            "New copies are saved again."
-        }));
-
+        let notification = gio::Notification::new(title);
+        notification.set_body(Some(body));
         notification.set_icon(&gio::ThemedIcon::new("edit-paste"));
+
         self.app.send_notification(Some("recording"), &notification);
     }
 
-    pub async fn add(&self, mut data: Vec<u8>) {
+    pub async fn add(&self, data: Vec<u8>) {
         if self.paused.get() {
             return;
         }
 
-        if extract::looks_like_paths(&data)
-            && let Ok(Some(uri_list)) = gio::spawn_blocking(extract::copied_files).await
-        {
-            data = uri_list;
-        }
+        let Ok(Some(data)) = gio::spawn_blocking(move || extract::resolve(data)).await else {
+            return;
+        };
 
         let Some((kind, mime)) = entry::detect(&data) else {
             return;
         };
 
-        let hash = blake3::hash(&data).to_string();
+        let hash = entry::hash(kind, &data);
         if self.move_to_top(&hash) {
             return;
         }
 
-        let data: Arc<[u8]> = data.into();
-        let (text, thumbnail) = match kind {
-            Kind::Text => (entry::clean_text(&String::from_utf8_lossy(&data)), None),
-            Kind::Files => (entry::file_names(&String::from_utf8_lossy(&data)), None),
-            Kind::Image => match self.create_thumbnail(&hash, data.clone()).await {
-                Ok((size, thumbnail)) => (size, Some(thumbnail)),
-                Err(e) => return eprintln!("could not read copied image: {e:#}"),
-            },
+        let (blob_path, thumbnail_path) = self.paths(&hash);
+        let saved =
+            gio::spawn_blocking(move || save(kind, data, &blob_path, &thumbnail_path)).await;
+
+        let (text, data) = match saved {
+            Ok(Ok(saved)) => saved,
+            Ok(Err(e)) => return eprintln!("could not save the copy: {e:#}"),
+            Err(_) => return,
         };
 
-        // The same data may have been copied again while the thumbnail was made.
+        // copied again while it was being saved
         if self.move_to_top(&hash) {
             return;
         }
 
         let entry = Entry {
-            hash,
+            hash: hash.clone(),
             kind,
             mime: mime.into(),
             text,
-            copied_at: unix_time(),
-            text_recognized: false,
+            copied_at: entry::now(),
             pinned: false,
+            image_text: None,
         };
 
-        let (index, dropped) = match self.history.borrow_mut().add(entry.clone(), &data) {
-            Ok(result) => result,
-            Err(e) => return eprintln!("could not save clipboard entry: {e:#}"),
+        let added = self.history.borrow_mut().add(entry.clone());
+        let (index, dropped) = match added {
+            Ok(added) => added,
+            Err(e) => return eprintln!("could not save history: {e:#}"),
         };
 
-        let hash = entry.hash.clone();
-        let items = &self.window.items;
-        items.insert(
-            u32::try_from(index).unwrap_or(0),
-            &Item::boxed(entry, thumbnail),
-        );
-
-        for _ in 0..dropped {
-            items.remove(items.n_items() - 1);
-        }
+        let thumbnail = load_thumbnail(&self.history.borrow(), &entry);
+        self.window.insert(index, &Item::boxed(entry, thumbnail));
+        self.window.remove_last(dropped);
 
         if kind == Kind::Image {
-            self.recognize_text(&hash, data).await;
+            self.read_image_text(&hash, data).await;
         }
     }
 
-    /// Makes an image searchable by the text in it. Takes a moment, so the
-    /// entry is already in the list while this runs.
-    async fn recognize_text(&self, hash: &str, data: Arc<[u8]>) {
-        let found = match gio::spawn_blocking(move || extract::text_in_image(&data)).await {
-            Ok(Ok(Some(found))) => entry::clean_text(&found),
-            Ok(Ok(None)) | Err(_) => return,
-            Ok(Err(e)) => return eprintln!("text recognition failed: {e:#}"),
-        };
-
-        let updated = self.history.borrow_mut().add_recognized_text(hash, &found);
-        match updated {
-            Ok(Some((index, entry))) => self.window.update(index, entry, None),
-            Ok(None) => {}
-            Err(e) => eprintln!("could not save history: {e:#}"),
-        }
-    }
-
-    /// Images saved by older versions may lack a thumbnail or their text.
-    /// Fixed one at a time in the background, so startup stays fast.
-    async fn repair_old_images(self) {
-        let unfinished: Vec<Entry> = self
-            .history
-            .borrow()
-            .entries()
-            .iter()
-            .filter(|entry| entry.kind == Kind::Image)
-            .filter(|entry| !entry.text_recognized || !self.has_thumbnail(entry))
-            .cloned()
-            .collect();
-
-        for entry in unfinished {
-            let Ok(data) = self.history.borrow().data(&entry.hash) else {
-                continue;
-            };
-            let data: Arc<[u8]> = data.into();
-
-            if !self.has_thumbnail(&entry)
-                && let Ok((_, thumbnail)) = self.create_thumbnail(&entry.hash, data.clone()).await
-                && let Some(index) = self.history.borrow().index_of(&entry.hash)
-            {
-                self.window.update(index, entry.clone(), Some(thumbnail));
-            }
-
-            if !entry.text_recognized {
-                self.recognize_text(&entry.hash, data).await;
-            }
-        }
-    }
-
-    fn has_thumbnail(&self, entry: &Entry) -> bool {
-        self.history.borrow().thumbnail_path(&entry.hash).is_file()
-    }
-
-    /// Asks first, then deletes every entry except the pinned ones.
     pub fn clear(&self) {
         let (total, pinned) = {
             let history = self.history.borrow();
@@ -217,35 +157,76 @@ impl Daemon {
 
         let daemon = self.clone();
         self.confirm.ask(&question, &detail, "Clear", move || {
-            let result = daemon.history.borrow_mut().clear();
-            match result {
-                Ok(()) => daemon
-                    .window
-                    .remove_from(daemon.history.borrow().pinned_count()),
+            let cleared = daemon.history.borrow_mut().clear();
+            match cleared {
+                Ok(()) => daemon.window.remove_from(pinned),
                 Err(e) => eprintln!("could not clear history: {e:#}"),
             }
         });
     }
 
-    /// Returns the image size as text ("Image 1920 × 1080") and the thumbnail.
-    async fn create_thumbnail(
-        &self,
-        hash: &str,
-        data: Arc<[u8]>,
-    ) -> anyhow::Result<(String, gdk::Texture)> {
-        let path = self.history.borrow().thumbnail_path(hash);
-        let thread_path = path.clone();
+    async fn read_image_text(&self, hash: &str, data: Vec<u8>) {
+        let found = match gio::spawn_blocking(move || extract::text_in_image(&data)).await {
+            Ok(Ok(Some(found))) => entry::clean_text(&found),
+            Ok(Ok(None)) | Err(_) => return,
+            Ok(Err(e)) => return eprintln!("text recognition failed: {e:#}"),
+        };
 
-        let (width, height) =
-            gio::spawn_blocking(move || extract::save_thumbnail(&data, &thread_path))
-                .await
-                .map_err(|_| anyhow::anyhow!("thumbnail thread panicked"))??;
-
-        let texture = gdk::Texture::from_filename(&path)?;
-        Ok((format!("Image {width} × {height}"), texture))
+        let updated = self.history.borrow_mut().set_image_text(hash, found);
+        match updated {
+            Ok(Some(index)) => self.window.update(index, self.entry(index), None),
+            Ok(None) => {}
+            Err(e) => eprintln!("could not save history: {e:#}"),
+        }
     }
 
-    /// Moves an existing entry to the top. Returns `false` if it isn't in the history.
+    /// Images from older versions, or copied while tesseract wasn't installed,
+    /// may still lack a thumbnail or their text. One at a time, so startup stays fast.
+    async fn finish_old_images(self) {
+        let unfinished: Vec<Entry> = self
+            .history
+            .borrow()
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind == Kind::Image)
+            .filter(|entry| entry.image_text.is_none() || !self.has_thumbnail(entry))
+            .cloned()
+            .collect();
+
+        for entry in unfinished {
+            let needs_thumbnail = !self.has_thumbnail(&entry);
+            let (blob_path, thumbnail_path) = self.paths(&entry.hash);
+            let thread_path = thumbnail_path.clone();
+
+            let loaded = gio::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+                let data = fs::read(blob_path)?;
+                if needs_thumbnail {
+                    extract::save_thumbnail(&data, &thread_path)?;
+                }
+
+                Ok(data)
+            })
+            .await;
+
+            let Ok(Ok(data)) = loaded else {
+                continue;
+            };
+
+            if needs_thumbnail
+                && let Ok(thumbnail) = gdk::Texture::from_filename(&thumbnail_path)
+                && let Some(index) = self.history.borrow().index_of(&entry.hash)
+            {
+                self.window
+                    .update(index, self.entry(index), Some(thumbnail));
+            }
+
+            if entry.image_text.is_none() {
+                self.read_image_text(&entry.hash, data).await;
+            }
+        }
+    }
+
+    /// Returns `false` if it isn't in the history.
     fn move_to_top(&self, hash: &str) -> bool {
         let Some(from) = self.history.borrow().index_of(hash) else {
             return false;
@@ -272,47 +253,63 @@ impl Daemon {
         }
     }
 
-    fn entry(&self, index: usize) -> Entry {
-        self.history.borrow().entries()[index].clone()
-    }
-
     fn remove(&self, entry: &Entry) {
         let Some(index) = self.history.borrow().index_of(&entry.hash) else {
             return;
         };
 
-        if let Err(e) = self.history.borrow_mut().remove(index) {
+        let removed = self.history.borrow_mut().remove(index);
+        if let Err(e) = removed {
             eprintln!("could not save history: {e:#}");
         }
 
-        if let Ok(index) = u32::try_from(index) {
-            self.window.items.remove(index);
-        }
+        self.window.remove(index);
     }
 
-    /// Puts the entry on the clipboard. The original bytes are used, so when
-    /// wl-paste picks it up again it has the same hash and just moves to the top.
+    /// The original bytes go back on the clipboard, so wl-paste sees the same
+    /// hash again and the entry just moves to the top.
     fn paste(&self, entry: &Entry) {
         let data = match self.history.borrow().data(&entry.hash) {
             Ok(data) => data,
-            Err(e) => return eprintln!("{e:#}"),
+            Err(e) => {
+                eprintln!("{e:#}, removing the entry");
+                return self.remove(entry);
+            }
         };
 
         let clipboard = self.window.clipboard();
-        match entry.kind {
-            Kind::Text => clipboard.set_text(&String::from_utf8_lossy(&data)),
-            Kind::Image => clipboard
-                .set_content(Some(&gdk::ContentProvider::for_bytes(
-                    &entry.mime,
-                    &glib::Bytes::from_owned(data),
-                )))
-                .unwrap_or_else(|e| eprintln!("could not set clipboard: {e}")),
-            Kind::Files => clipboard
-                .set_content(Some(&files_content(data)))
-                .unwrap_or_else(|e| eprintln!("could not set clipboard: {e}")),
+        let content = match entry.kind {
+            Kind::Text => {
+                clipboard.set_text(&String::from_utf8_lossy(&data));
+                None
+            }
+            Kind::Image => Some(gdk::ContentProvider::for_bytes(
+                &entry.mime,
+                &glib::Bytes::from_owned(data),
+            )),
+            Kind::Files => Some(files_content(data)),
+        };
+
+        if let Some(content) = content
+            && let Err(e) = clipboard.set_content(Some(&content))
+        {
+            eprintln!("could not set the clipboard: {e}");
         }
 
         self.window.hide();
+    }
+
+    fn entry(&self, index: usize) -> Entry {
+        self.history.borrow().entries()[index].clone()
+    }
+
+    fn paths(&self, hash: &str) -> (PathBuf, PathBuf) {
+        let history = self.history.borrow();
+        (history.blob_path(hash), history.thumbnail_path(hash))
+    }
+
+    fn has_thumbnail(&self, entry: &Entry) -> bool {
+        self.history.borrow().thumbnail_path(&entry.hash).is_file()
     }
 
     fn connect_window(&self) {
@@ -326,6 +323,7 @@ impl Daemon {
 
     fn on_key(&self, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
         const JUMP: i32 = 5;
+
         let ctrl = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
         let window = &self.window;
@@ -361,24 +359,46 @@ impl Daemon {
                     self.remove(&entry);
                 }
             }
+
             _ => return glib::Propagation::Proceed,
         }
+
         glib::Propagation::Stop
     }
+}
+
+/// Returns the entry's text and hands the data back. Slow for big copies.
+fn save(
+    kind: Kind,
+    data: Vec<u8>,
+    blob_path: &Path,
+    thumbnail_path: &Path,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    let text = match kind {
+        Kind::Text => entry::clean_text(&String::from_utf8_lossy(&data)),
+        Kind::Files => entry::file_names(&String::from_utf8_lossy(&data)),
+        Kind::Image => {
+            let (width, height) = extract::save_thumbnail(&data, thumbnail_path)?;
+            format!("Image {width} × {height}")
+        }
+    };
+
+    fs::write(blob_path, &data)?;
+
+    Ok((text, data))
 }
 
 /// File managers read `text/uri-list` or the GNOME format, editors and terminals plain text.
 fn files_content(uri_list: Vec<u8>) -> gdk::ContentProvider {
     let mut gnome_format = b"copy\n".to_vec();
     gnome_format.extend_from_slice(&uri_list);
+
     let uri_list = glib::Bytes::from_owned(uri_list);
+    let gnome_format = glib::Bytes::from_owned(gnome_format);
 
     gdk::ContentProvider::new_union(&[
         gdk::ContentProvider::for_bytes("text/uri-list", &uri_list),
-        gdk::ContentProvider::for_bytes(
-            "x-special/gnome-copied-files",
-            &glib::Bytes::from_owned(gnome_format),
-        ),
+        gdk::ContentProvider::for_bytes("x-special/gnome-copied-files", &gnome_format),
         gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &uri_list),
     ])
 }
@@ -387,11 +407,6 @@ fn load_thumbnail(history: &History, entry: &Entry) -> Option<gdk::Texture> {
     if entry.kind != Kind::Image {
         return None;
     }
-    gdk::Texture::from_filename(history.thumbnail_path(&entry.hash)).ok()
-}
 
-fn unix_time() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs())
+    gdk::Texture::from_filename(history.thumbnail_path(&entry.hash)).ok()
 }

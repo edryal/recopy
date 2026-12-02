@@ -1,6 +1,7 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 
-/// How much text of an entry is kept for showing and searching.
 const MAX_TEXT_LENGTH: usize = 1000;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,16 +17,14 @@ pub struct Entry {
     pub hash: String,
     pub kind: Kind,
     pub mime: String,
-    /// The text that's shown and searched: the copied text, the file names,
-    /// or for images their size plus any text found in them.
     #[serde(alias = "preview")]
     pub text: String,
     pub copied_at: u64,
-    /// For images: whether `text` already includes the text found in the image.
-    #[serde(default)]
-    pub text_recognized: bool,
     #[serde(default)]
     pub pinned: bool,
+    /// `None` until the image was read.
+    #[serde(default)]
+    pub image_text: Option<String>,
 }
 
 pub fn detect(data: &[u8]) -> Option<(Kind, &'static str)> {
@@ -49,10 +48,21 @@ pub fn detect(data: &[u8]) -> Option<(Kind, &'static str)> {
     }
 }
 
-/// Puts the text on one line and shortens it.
+/// Copying a line with or without its newline gives the same entry.
+pub fn hash(kind: Kind, data: &[u8]) -> String {
+    let data = if kind == Kind::Image {
+        data
+    } else {
+        data.trim_ascii()
+    };
+
+    blake3::hash(data).to_string()
+}
+
 pub fn clean_text(text: &str) -> String {
     let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    // Cut by characters: cutting a &str inside a multi-byte character panics.
+
+    // by characters, slicing a &str inside a multi-byte character panics
     words.chars().take(MAX_TEXT_LENGTH).collect()
 }
 
@@ -61,6 +71,26 @@ pub fn file_names(uri_list: &str) -> String {
         .map(file_name)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
+}
+
+/// `now`, `5m`, `3h`, `2d`, `6w`
+pub fn age(copied_at: u64, now: u64) -> String {
+    let seconds = now.saturating_sub(copied_at);
+    let (minute, hour, day, week) = (60, 60 * 60, 24 * 60 * 60, 7 * 24 * 60 * 60);
+
+    match seconds {
+        s if s < minute => "now".to_owned(),
+        s if s < hour => format!("{}m", s / minute),
+        s if s < day => format!("{}h", s / hour),
+        s if s < week => format!("{}d", s / day),
+        s => format!("{}w", s / week),
+    }
 }
 
 fn non_empty_lines(text: &str) -> impl Iterator<Item = &str> {
@@ -73,6 +103,7 @@ fn file_name(uri: &str) -> String {
         .rsplit('/')
         .find(|part| !part.is_empty())
         .unwrap_or(path);
+
     percent_decode(name)
 }
 
@@ -80,8 +111,8 @@ fn file_name(uri: &str) -> String {
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
 
+    let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
             && let Some(hex) = text.get(i + 1..i + 3)
@@ -135,6 +166,16 @@ mod tests {
     }
 
     #[test]
+    fn hash_ignores_whitespace_around_text() {
+        assert_eq!(
+            hash(Kind::Text, b"let a = 1;\n"),
+            hash(Kind::Text, b"let a = 1;")
+        );
+        assert_ne!(hash(Kind::Text, b"a b"), hash(Kind::Text, b"ab"));
+        assert_ne!(hash(Kind::Image, b"x\n"), hash(Kind::Image, b"x"));
+    }
+
+    #[test]
     fn clean_text_is_one_line() {
         assert_eq!(clean_text("  one\n\n two\tthree "), "one two three");
     }
@@ -152,10 +193,25 @@ mod tests {
     }
 
     #[test]
+    fn shows_age() {
+        let now = 10_000_000;
+
+        assert_eq!(age(now, now), "now");
+        assert_eq!(age(now - 59, now), "now");
+        assert_eq!(age(now - 5 * 60, now), "5m");
+        assert_eq!(age(now - 3 * 60 * 60, now), "3h");
+        assert_eq!(age(now - 2 * 24 * 60 * 60, now), "2d");
+        assert_eq!(age(now - 15 * 24 * 60 * 60, now), "2w");
+        assert_eq!(age(now + 10, now), "now");
+    }
+
+    #[test]
     fn reads_old_history_files() {
-        let json = r#"{"hash":"a","kind":"text","mime":"text/plain","preview":"hi","copied_at":0}"#;
+        let json = r#"{"hash":"a","kind":"text","mime":"text/plain","preview":"hi","copied_at":0,"text_recognized":true}"#;
         let entry: Entry = serde_json::from_str(json).unwrap();
+
         assert_eq!(entry.text, "hi");
-        assert!(!entry.text_recognized);
+        assert!(!entry.pinned);
+        assert_eq!(entry.image_text, None);
     }
 }

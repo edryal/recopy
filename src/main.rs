@@ -19,7 +19,7 @@ use crate::daemon::Daemon;
 const APP_ID: &str = concat!("org.codeberg.edryal.", env!("CARGO_PKG_NAME"));
 const MAX_COPY_SIZE: usize = 50 * 1024 * 1024;
 
-/// - `recopy`           starts the daemon
+/// - `recopy`           starts the daemon, or shows the window if it's running
 /// - `recopy --toggle`  shows or hides the window
 /// - `recopy store`     adds what's on stdin (for `wl-paste --watch`)
 ///
@@ -65,6 +65,7 @@ fn main() -> glib::ExitCode {
         if let Some(daemon) = daemon.get() {
             run_command(daemon, command);
         }
+
         glib::ExitCode::SUCCESS
     });
 
@@ -82,16 +83,19 @@ fn run_command(daemon: &Daemon, command: &gio::ApplicationCommandLine) {
     }
 
     let is_store = command.arguments().get(1).and_then(|arg| arg.to_str()) == Some("store");
+    if !is_store {
+        if command.is_remote() {
+            daemon.window.show();
+        }
+        return;
+    }
 
     // wl-paste sets this to "sensitive" for passwords and "clear" when the clipboard is emptied.
     let has_data = command
         .getenv("CLIPBOARD_STATE")
         .is_none_or(|state| state == "data");
 
-    if is_store
-        && has_data
-        && let Some(stdin) = command.stdin()
-    {
+    if has_data && let Some(stdin) = command.stdin() {
         let daemon = daemon.clone();
 
         // Holding on to `command` keeps the `store` process waiting until we're done reading.
@@ -108,16 +112,20 @@ fn run_command(daemon: &Daemon, command: &gio::ApplicationCommandLine) {
 
 async fn read_all(stream: &gio::InputStream) -> anyhow::Result<Vec<u8>> {
     let mut data = Vec::new();
+
     loop {
         let chunk = stream
             .read_bytes_future(64 * 1024, glib::Priority::DEFAULT)
             .await?;
+
         if chunk.is_empty() {
             return Ok(data);
         }
+
         if data.len() + chunk.len() > MAX_COPY_SIZE {
             anyhow::bail!("copy is larger than {} MB", MAX_COPY_SIZE / 1024 / 1024);
         }
+
         data.extend_from_slice(&chunk);
     }
 }

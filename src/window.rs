@@ -21,9 +21,8 @@ const TABS: [(&str, Option<Kind>); 4] = [
 
 #[derive(Clone)]
 pub struct HistoryWindow {
-    /// All entries, in the same order as `History::entries()`.
-    pub items: gio::ListStore,
-    /// The entries that match the search and tab.
+    /// Same order as `History::entries()`, so indexes can be shared.
+    items: gio::ListStore,
     visible: gtk::SingleSelection,
     window: gtk::ApplicationWindow,
     list: gtk::ListView,
@@ -47,19 +46,8 @@ impl HistoryWindow {
             }
         ));
 
-        let filtered = gtk::FilterListModel::new(Some(items.clone()), Some(list_filter.clone()));
-        let visible = gtk::SingleSelection::new(Some(filtered));
+        let (list, visible, list_area) = new_list(&items, &list_filter);
 
-        let list = gtk::ListView::builder()
-            .model(&visible)
-            .factory(&row::factory())
-            .single_click_activate(true)
-            .build();
-        let scroll = gtk::ScrolledWindow::builder()
-            .child(&list)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .build();
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Search")
             .hexpand(true)
@@ -90,11 +78,11 @@ impl HistoryWindow {
             .visible(false)
             .css_classes(["paused-badge"])
             .build();
+
         let header = gtk::Box::builder()
             .spacing(8)
             .css_classes(["header"])
             .build();
-
         header.append(&search);
         header.append(&paused_badge);
         header.append(&tab_bar);
@@ -109,9 +97,8 @@ impl HistoryWindow {
             .overflow(gtk::Overflow::Hidden)
             .css_classes(["panel"])
             .build();
-
         panel.append(&header);
-        panel.append(&scroll);
+        panel.append(&list_area);
 
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -124,6 +111,7 @@ impl HistoryWindow {
         layer::cover_screen(&window);
         style::load(&WidgetExt::display(&window));
         search.set_key_capture_widget(Some(&window));
+
         layer::on_click_outside(
             &window,
             glib::clone!(
@@ -144,53 +132,48 @@ impl HistoryWindow {
         }
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        self.paused_badge.set_visible(paused);
+    pub fn set_items(&self, items: &[glib::BoxedAnyObject]) {
+        self.items.splice(0, self.items.n_items(), items);
     }
 
-    /// Replaces the entry at `index` in `items`. Without a new thumbnail, the old one is kept.
+    pub fn insert(&self, index: usize, item: &glib::BoxedAnyObject) {
+        self.items.insert(position(index), item);
+    }
+
+    /// Without a new thumbnail, the old one is kept.
     pub fn update(&self, index: usize, entry: Entry, thumbnail: Option<gdk::Texture>) {
-        let Ok(index) = u32::try_from(index) else {
-            return;
-        };
+        let index = position(index);
+        let thumbnail = thumbnail.or_else(|| self.thumbnail_at(index));
 
-        let Some(old) = self
-            .items
-            .item(index)
-            .and_downcast::<glib::BoxedAnyObject>()
-        else {
-            return;
-        };
-
-        let thumbnail = thumbnail.or_else(|| old.borrow::<Item>().thumbnail.clone());
         self.items
             .splice(index, 1, &[Item::boxed(entry, thumbnail)]);
     }
 
-    /// Moves the entry at `from` to `to`, showing its new state (like being pinned).
     pub fn move_entry(&self, from: usize, to: usize, entry: Entry) {
-        let (Ok(from), Ok(to)) = (u32::try_from(from), u32::try_from(to)) else {
-            return;
-        };
+        let (from, to) = (position(from), position(to));
+        let thumbnail = self.thumbnail_at(from);
 
-        let Some(old) = self.items.item(from).and_downcast::<glib::BoxedAnyObject>() else {
-            return;
-        };
-
-        let thumbnail = old.borrow::<Item>().thumbnail.clone();
         self.items.remove(from);
         self.items.insert(to, &Item::boxed(entry, thumbnail));
     }
 
-    /// Removes every entry from `start` to the end.
-    pub fn remove_from(&self, start: usize) {
-        let start = u32::try_from(start).unwrap_or(u32::MAX);
-        while self.items.n_items() > start {
-            self.items.remove(self.items.n_items() - 1);
-        }
+    pub fn remove(&self, index: usize) {
+        self.items.remove(position(index));
     }
 
-    /// Runs when a row is clicked.
+    pub fn remove_last(&self, count: usize) {
+        let count = position(count).min(self.items.n_items());
+        self.remove_from_position(self.items.n_items() - count);
+    }
+
+    pub fn remove_from(&self, index: usize) {
+        self.remove_from_position(position(index).min(self.items.n_items()));
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused_badge.set_visible(paused);
+    }
+
     pub fn on_activate(&self, callback: impl Fn(Entry) + 'static) {
         let window = self.clone();
         self.list.connect_activate(move |_, position| {
@@ -200,7 +183,7 @@ impl HistoryWindow {
         });
     }
 
-    /// Runs on every key press, before the search field sees it.
+    /// Runs before the search field sees the key.
     pub fn on_key(
         &self,
         callback: impl Fn(gdk::Key, gdk::ModifierType) -> glib::Propagation + 'static,
@@ -208,6 +191,7 @@ impl HistoryWindow {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         keys.connect_key_pressed(move |_, key, _, modifiers| callback(key, modifiers));
+
         self.window.add_controller(keys);
     }
 
@@ -227,6 +211,10 @@ impl HistoryWindow {
         self.search.set_text("");
         self.tabs[0].set_active(true);
         self.select(0);
+
+        // the ages ("5m") are worked out when rows are bound, rebind them
+        self.list.set_factory(Some(&row::factory()));
+
         self.window.present();
         self.search.grab_focus();
     }
@@ -235,7 +223,7 @@ impl HistoryWindow {
         self.window.set_visible(false);
     }
 
-    /// Moves the selection by `steps` rows (negative moves up), stopping at the ends.
+    /// Negative steps move up. Stops at both ends.
     pub fn move_selection(&self, steps: i32) {
         let Some(current) = self.selected_position() else {
             return self.select(0);
@@ -251,10 +239,6 @@ impl HistoryWindow {
 
     pub fn select_last(&self) {
         self.select(self.last_position());
-    }
-
-    fn last_position(&self) -> u32 {
-        self.visible.n_items().saturating_sub(1)
     }
 
     pub fn next_tab(&self) {
@@ -275,6 +259,7 @@ impl HistoryWindow {
             .iter()
             .position(gtk::ToggleButton::is_active)
             .unwrap_or(0);
+
         self.tabs[(current + steps) % self.tabs.len()].set_active(true);
         self.select(0);
     }
@@ -283,12 +268,26 @@ impl HistoryWindow {
         Some(self.visible.selected()).filter(|&i| i != gtk::INVALID_LIST_POSITION)
     }
 
+    fn last_position(&self) -> u32 {
+        self.visible.n_items().saturating_sub(1)
+    }
+
     fn entry_at(&self, position: u32) -> Option<Entry> {
         let item = self
             .visible
             .item(position)
             .and_downcast::<glib::BoxedAnyObject>()?;
+
         Some(item.borrow::<Item>().entry.clone())
+    }
+
+    fn thumbnail_at(&self, position: u32) -> Option<gdk::Texture> {
+        let item = self
+            .items
+            .item(position)
+            .and_downcast::<glib::BoxedAnyObject>()?;
+
+        item.borrow::<Item>().thumbnail.clone()
     }
 
     fn select(&self, position: u32) {
@@ -298,6 +297,67 @@ impl HistoryWindow {
                 .scroll_to(position, gtk::ListScrollFlags::NONE, None);
         }
     }
+
+    fn remove_from_position(&self, start: u32) {
+        let count = self.items.n_items() - start;
+        self.items
+            .splice(start, count, &[] as &[glib::BoxedAnyObject]);
+    }
+}
+
+/// History indexes are `usize`, list positions `u32`.
+fn position(index: usize) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
+}
+
+fn new_list(
+    items: &gio::ListStore,
+    filter: &gtk::CustomFilter,
+) -> (gtk::ListView, gtk::SingleSelection, gtk::Overlay) {
+    let filtered = gtk::FilterListModel::new(Some(items.clone()), Some(filter.clone()));
+    let visible = gtk::SingleSelection::new(Some(filtered));
+
+    let list = gtk::ListView::builder()
+        .model(&visible)
+        .factory(&row::factory())
+        .single_click_activate(true)
+        .build();
+
+    let scroll = gtk::ScrolledWindow::builder()
+        .child(&list)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .build();
+
+    let empty = gtk::Label::builder()
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .can_target(false)
+        .css_classes(["empty"])
+        .build();
+    show_empty(&empty, 0, 0);
+
+    visible.connect_items_changed(glib::clone!(
+        #[weak]
+        items,
+        #[weak]
+        empty,
+        move |visible, _, _, _| show_empty(&empty, visible.n_items(), items.n_items())
+    ));
+
+    let list_area = gtk::Overlay::builder().child(&scroll).build();
+    list_area.add_overlay(&empty);
+
+    (list, visible, list_area)
+}
+
+fn show_empty(label: &gtk::Label, shown: u32, total: u32) {
+    label.set_visible(shown == 0);
+    label.set_label(if total == 0 {
+        "Nothing copied yet"
+    } else {
+        "No matches"
+    });
 }
 
 fn new_tabs(filter: &Rc<Filter>, list_filter: &gtk::CustomFilter) -> Vec<gtk::ToggleButton> {

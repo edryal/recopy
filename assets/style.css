@@ -93,6 +93,16 @@ listview>row:selected {
     color: inherit;
 }
 
+.age {
+    margin-left: 4px;
+    font-size: 0.8em;
+    opacity: 0.45;
+}
+
+.empty {
+    opacity: 0.45;
+}
+
 .confirm {
     padding: 18px 22px;
     border: 2px solid @theme_selected_bg_color;
